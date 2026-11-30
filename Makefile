@@ -74,5 +74,19 @@ $(BUILD)/%.o: %.c
 clean:
 	rm -rf $(BUILD)
 
-.PHONY: all clean
+# Host unit tests of source/dsp.c with a simulated PowerQuad (tests/host).
+# Any C compiler works, e.g.  make test HOSTCC="python -m ziglang cc"
+HOSTCC   ?= cc
+TEST_EXE := $(BUILD)/host/test_dsp$(if $(filter Windows_NT,$(OS)),.exe,)
+
+test: $(TEST_EXE)
+	$(TEST_EXE) 0
+	$(TEST_EXE) 1
+
+$(TEST_EXE): tests/host/test_dsp.c tests/host/fakes.c source/dsp.c
+	@mkdir -p $(dir $@)
+	$(HOSTCC) -std=gnu17 -O1 -Wall -DFLOAT32 -DEMBED -Itests/host -Isource \
+	    tests/host/test_dsp.c tests/host/fakes.c source/dsp.c -lm -o $@
+
+.PHONY: all clean test
 -include $(DEPS)
