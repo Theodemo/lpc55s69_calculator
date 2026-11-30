@@ -12,7 +12,9 @@
 
 #include <stdlib.h>
 #include <stdio.h>
+#include <string.h>
 #include <ctype.h>
+#include <errno.h>
 #include <fcntl.h>
 
 #include "fsl_debug_console.h"
@@ -218,34 +220,151 @@ when the command line is on.
 	}
 }
 
-/***** 
+/* system tick counter, limited to 23 bits so that sys_clock() stays exact
+ * in a float (24-bit mantissa): it wraps after about 2 h 20 min. */
+#define SYS_TICK_MASK		0x7FFFFFU
+extern volatile uint32_t sys_tick_cnt;
+
+static uint32_t elapsed_ms(uint32_t start)
+{
+	return (sys_tick_cnt - start) & SYS_TICK_MASK;
+}
+
+/*
+ * uart_getc_timeout : get a char, or -1 if nothing arrives within ms milliseconds
+ */
+static int uart_getc_timeout(USART_Type *base, uint32_t ms)
+{
+	uint32_t start=sys_tick_cnt;
+	while (rxbuf.i_w==rxbuf.i_r) {
+		if (elapsed_ms(start)>=ms) return -1;
+	}
+	return (unsigned char)uart_getc(base);
+}
+
+/* time allowed between the bytes of an escape sequence: at 115200 bauds,
+ * a whole sequence arrives in less than a millisecond, while a user
+ * pressing the ESC key alone sends nothing more. */
+#define ESC_TIMEOUT_MS		30U
+
+/*
+ * decode a VT100/xterm escape sequence (the ESC byte is already read)
+ *   ESC [ A..D        arrows (ESC [ 1 ; 5 C/D = Ctrl+arrow = word move)
+ *   ESC [ H / F       home / end         ESC [ n ~   home, end, delete, page up/down, F5-F12
+ *   ESC O P..S        F1-F4              ESC O H / F home / end
+ */
+static scan_t decode_escape(void)
+{
+	int c=uart_getc_timeout(USART0,ESC_TIMEOUT_MS);
+	int p[2]={0,0}, np=0;
+
+	if (c<0) return escape;					/* ESC key alone */
+
+	if (c=='O') {							/* SS3 sequences */
+		switch (uart_getc_timeout(USART0,ESC_TIMEOUT_MS)) {
+		case 'P': return fk1;
+		case 'Q': return fk2;
+		case 'R': return fk3;
+		case 'S': return fk4;
+		case 'H': return line_start;
+		case 'F': return line_end;
+		case 'A': return cursor_up;
+		case 'B': return cursor_down;
+		case 'C': return cursor_right;
+		case 'D': return cursor_left;
+		default:  return key_normal;		/* unknown: ignored by edit() */
+		}
+	}
+	if (c!='[') return escape;
+
+	/* CSI: numeric parameters separated by ';', then a final byte */
+	while ((c=uart_getc_timeout(USART0,ESC_TIMEOUT_MS))>=0) {
+		if (c>='0' && c<='9') {
+			p[np]=p[np]*10+(c-'0');
+		} else if (c==';') {
+			if (np<1) np++;
+		} else {
+			break;
+		}
+	}
+	switch (c) {
+	case 'A': return cursor_up;
+	case 'B': return cursor_down;
+	case 'C': return (p[1]==5) ? word_right : cursor_right;
+	case 'D': return (p[1]==5) ? word_left : cursor_left;
+	case 'H': return line_start;
+	case 'F': return line_end;
+	case '~':
+		switch (p[0]) {
+		case 1: case 7: return line_start;
+		case 4: case 8: return line_end;
+		case 3:  return delete;
+		case 5:  return page_up;
+		case 6:  return page_down;
+		case 15: return fk5;
+		case 17: return fk6;
+		case 18: return fk7;
+		case 19: return fk8;
+		case 20: return fk9;
+		case 21: return fk10;
+		case 23: return fk11;
+		case 24: return fk12;
+		default: return key_normal;
+		}
+	default:
+		return key_normal;
+	}
+}
+
+/*****
 	wait for a keystroke. return the scancode and the ascii code.
 	scancode should be a code from scan_t. Do at least generate
 	'enter'.
 *****/
 int sys_wait_key (scan_t *scan)
 {
-	char c=uart_getc(USART0);
+	int c=(unsigned char)uart_getc(USART0);
+
+	*scan=key_normal;
 	switch (c) {
 	case '\r':
 	case '\n':
-		c='\n';
 		*scan=enter;
-		break;
+		return '\n';
+	case 0x7F:					/* DEL, sent by most terminals for backspace */
+	case 0x08:					/* BS */
+		*scan=backspace;
+		return 0;
+	case '\t':					/* TAB: completion */
+		*scan=help;
+		return 0;
+	case 0x01:					/* Ctrl-A */
+		*scan=line_start;
+		return 0;
+	case 0x05:					/* Ctrl-E */
+		*scan=line_end;
+		return 0;
+	case 0x04:					/* Ctrl-D: end of input */
+		*scan=eot;
+		return 0;
+	case 0x1B:					/* ESC: escape sequence or ESC key */
+		*scan=decode_escape();
+		return 0;
 	default:
-		*scan=key_normal;
+		return c;
 	}
-	return c;
 }
 
 int sys_test_key (void)
 /***** test_key
 	see, if user pressed the keyboard.
 	return the scancode, if he did.
+	The RX interrupt moves every received byte to rxbuf, so we look there
+	rather than in the USART FIFO, which the ISR keeps empty.
 *****/
 {
-	if (USART0->FIFOSTAT & USART_FIFOSTAT_RXNOTEMPTY_MASK) {
-		USART_ReadByte(USART0);
+	if (rxbuf.i_w!=rxbuf.i_r) {
+		uart_getc(USART0);
 		return escape;
 	}
 	return 0;
@@ -267,11 +386,13 @@ added, such as viewing old text. But the input line should be
 visible as soon as a key is pressed by the user.
 ****/
 
+/* The text screen is a VT100/ANSI terminal on the other end of the UART:
+ * each operation is an escape sequence "ESC [ ...". */
 void sys_clear (void)
 /***** Clear the text screen
 ******/
 {
-	/* A COMPLETER */
+	uart_puts(USART0,"\x1b[2J\x1b[H");		/* erase the screen, cursor home */
 }
 
 void text_mode ()
@@ -281,31 +402,31 @@ void text_mode ()
 void move_cl_cb (void)
 /* move the text cursor left */
 {
-	/* A COMPLETER */
+	uart_puts(USART0,"\x1b[D");
 }
 
 void move_cr_cb (void)
 /* move the text cursor right */
 {
-	/* A COMPLETER */
+	uart_puts(USART0,"\x1b[C");
 }
 
 void cursor_on_cb (void)
 /* switch cursor on */
 {
-	/* A COMPLETER */
+	uart_puts(USART0,"\x1b[?25h");
 }
 
 void cursor_off_cb (void)
 /* switch cursor off */
 {
-	/* A COMPLETER */
+	uart_puts(USART0,"\x1b[?25l");
 }
 
 void clear_eol (void)
 /* clear the text line from cursor position */
 {
-	/* A COMPLETER */
+	uart_puts(USART0,"\x1b[K");
 }
 
 void edit_off_cb (void)
@@ -333,14 +454,14 @@ volatile uint32_t sys_tick_cnt=0;
  */
 void SysTick_Handler(void)
 {
-
+	sys_tick_cnt=(sys_tick_cnt+1U) & SYS_TICK_MASK;
 }
 
 real sys_clock (void)
 /***** define a timer in seconds.
 ******/
 {
-	return 0.0;
+	return (real)sys_tick_cnt*(real)0.001;
 }
 
 void sys_wait (real time, scan_t *scan)
@@ -348,10 +469,20 @@ void sys_wait (real time, scan_t *scan)
 Return the scan code or 0 (time exceeded).
 ******/
 {
-	if (user_break) {		// a key was pressed, so stop and quit
-		char c;
-		c=uart_getc(USART0); *scan=escape;
-		return;
+	uint32_t start=sys_tick_cnt;
+	uint32_t ms;
+
+	*scan=key_normal;						/* 0: time exceeded */
+	if (time<=(real)0.0) return;
+	ms = (time*(real)1000.0 >= (real)SYS_TICK_MASK) ? SYS_TICK_MASK
+	                                                : (uint32_t)(time*(real)1000.0+(real)0.5);
+	while (elapsed_ms(start)<ms) {
+		if (rxbuf.i_w!=rxbuf.i_r) {			/* a key was pressed, so stop and quit */
+			uart_getc(USART0);
+			*scan=escape;
+			return;
+		}
+		__WFI();							/* sleep until the next interrupt (SysTick or UART) */
 	}
 }
 
@@ -361,6 +492,10 @@ Return the scan code or 0 (time exceeded).
 static bool card_ready = false;
 sd_card_t card;
 static FATFS fs;
+
+/* files opened through the libc (fopen...): see the libc stubs below */
+#define MAX_FILES			5
+static bool file_used[MAX_FILES];
 
 char cur_path[64]="";
 
@@ -432,8 +567,11 @@ static void sd_info(sd_card_t *card)
 /* card_detect_cb
  *   card detection callback, called from the SDIO card detection ISR
  */
+static volatile bool card_inserted = false;
+
 static void card_detect_cb(bool isInserted, void *userData)
 {
+    card_inserted=isInserted;
     updateFS=true;
 }
 
@@ -445,24 +583,32 @@ static void update_sd_state()
 	FRESULT res;
 	const TCHAR driverNumberBuffer[3U] = {SDDISK + '0', ':', '/'};
 
+	/* follow the last state reported by the card detection, so that a
+	 * bouncing contact cannot leave us mounted on an empty slot */
+	if (card_inserted==card_ready) return;
+
 	if (!card_ready) {
 		/* Init card. */
-		SD_CardInit(&card);
+		if (SD_CardInit(&card)!=kStatus_Success) return;
 //		sd_info(&card);
-		/* mount file system */
-//		res=f_mount( A COMPLETER );
+		/* mount file system (1: mount now, so that errors show up here) */
+		res=f_mount(&fs, driverNumberBuffer, 1U);
 		if (res!=FR_OK) return;
 		/* select the drive */
-//		res=f_chdrive( A COMPLETER );
+		res=f_chdrive(driverNumberBuffer);
 		if (res!=FR_OK) return;
 		/* get the current root path */
-//		res=f_getcwd( A COMPLETER );
+		res=f_getcwd(cur_path, sizeof(cur_path));
 		if (res!=FR_OK) return;
 		card_ready=true;
 	} else {
 		card_ready=false;
+		/* close the files still open: the card is gone */
+		for (int i=0; i<MAX_FILES; i++) file_used[i]=false;
 		/* unmount file system */
-//		f_mount( A COMPLETER );
+		f_mount(NULL, driverNumberBuffer, 0U);
+		SD_CardDeinit(&card);
+		cur_path[0]=0;
 	}
 }
 
@@ -559,7 +705,13 @@ int fs_dir(char *dir_name, char *pat, char ** files[], int *files_count)
  */
 char *fs_cd (char *dir)
 {
-	/* A COMPLETER */
+	if (card_ready && dir && dir[0]) {
+		if (f_chdir(dir)==FR_OK) {
+			f_getcwd(cur_path, sizeof(cur_path));
+		} else {
+			outputf(calc,"cd: no such directory %s\n",dir);
+		}
+	}
 
 	return path[0];
 }
@@ -571,9 +723,7 @@ int fs_mkdir(char* dirname)
 {
 	if (!card_ready) return -1;
 
-	/* A COMPLETER */
-
-	return -1;
+	return (f_mkdir(dirname)==FR_OK) ? 0 : -1;
 }
 
 /* fs_rm --> rm command
@@ -583,48 +733,125 @@ int fs_rm(char* filename)
 {
 	if (!card_ready) return -1;
 
-	/* A COMPLETER */
-
-	return -1;
+	return (f_unlink(filename)==FR_OK) ? 0 : -1;
 }
 
 /************************ libc stubs *******************/
 /*   file access:
  *   - to load modules
  *   - to read the help text
+ *
+ * newlib turns fopen/fread/fwrite/fprintf/fclose into calls to _open,
+ * _read, _write and _close. Descriptors 0, 1 and 2 (stdin, stdout,
+ * stderr) are the UART console; descriptors from FD_FIRST up are FatFs
+ * files on the SD card.
  */
-#define MAX_FILES			5
+#define FD_FIRST			3
 
 FIL files[MAX_FILES];
 int cur_file=-1;
 
+/* index in files[] of an open descriptor, or -1 */
+static int fd_index(int fd)
+{
+	int i=fd-FD_FIRST;
+	if (i<0 || i>=MAX_FILES || !file_used[i]) return -1;
+	return i;
+}
+
 int _open(const char *name, int flags, int mode) {
 	FRESULT res;
+	BYTE fmode;
+	int i;
 
-	/* A COMPLETER */
-	
-	return -1;
+	(void)mode;
+	if (!card_ready) {
+		errno=ENODEV;
+		return -1;
+	}
+	for (i=0; i<MAX_FILES && file_used[i]; i++) ;
+	if (i==MAX_FILES) {
+		errno=ENFILE;
+		return -1;
+	}
+
+	/* translate the POSIX flags into FatFs access modes */
+	switch (flags & O_ACCMODE) {
+	case O_RDONLY: fmode=FA_READ; break;
+	case O_WRONLY: fmode=FA_WRITE; break;
+	default:       fmode=FA_READ|FA_WRITE; break;
+	}
+	if (flags & O_CREAT) {
+		if (flags & O_EXCL)       fmode|=FA_CREATE_NEW;
+		else if (flags & O_TRUNC) fmode|=FA_CREATE_ALWAYS;
+		else                      fmode|=FA_OPEN_ALWAYS;
+	}
+	if (flags & O_APPEND) fmode|=FA_OPEN_APPEND;
+
+	res=f_open(&files[i], name, fmode);
+	if (res!=FR_OK) {
+		errno=(res==FR_NO_FILE || res==FR_NO_PATH) ? ENOENT : EIO;
+		return -1;
+	}
+	file_used[i]=true;
+	cur_file=i;
+	return i+FD_FIRST;
 }
 
 int _close(int fd) {
+	int i;
 
-	/* A COMPLETER */
-
-	return -1;
+	if (fd>=0 && fd<FD_FIRST) return 0;		/* console */
+	if ((i=fd_index(fd))<0) {
+		errno=EBADF;
+		return -1;
+	}
+	file_used[i]=false;
+	if (cur_file==i) cur_file=-1;
+	return (f_close(&files[i])==FR_OK) ? 0 : -1;
 }
 
 int _read(int fd, char *ptr, int len) {
+	UINT br;
+	int i;
 
-	/* A COMPLETER */
-
-	return -1;
+	if (len<=0) return 0;
+	if (fd==0) {							/* stdin: one char from the UART */
+		ptr[0]=uart_getc(USART0);
+		return 1;
+	}
+	if ((i=fd_index(fd))<0) {
+		errno=EBADF;
+		return -1;
+	}
+	if (f_read(&files[i], ptr, (UINT)len, &br)!=FR_OK) {
+		errno=EIO;
+		return -1;
+	}
+	return (int)br;							/* 0 at the end of the file */
 }
 
 int _write(int fd, char *ptr, int len) {
+	UINT bw;
+	int i;
 
-	/* A COMPLETER */
-
-	return -1;
+	if (fd==1 || fd==2) {					/* stdout, stderr: the UART */
+		for (i=0; i<len; i++) {
+			if (ptr[i]=='\n') uart_putc(USART0,'\r');
+			uart_putc(USART0,ptr[i]);
+		}
+		return len;
+	}
+	if ((i=fd_index(fd))<0) {
+		errno=EBADF;
+		return -1;
+	}
+	if (f_write(&files[i], ptr, (UINT)len, &bw)!=FR_OK) {
+		errno=EIO;
+		return -1;
+	}
+	if ((int)bw<len) errno=ENOSPC;			/* card full */
+	return (int)bw;
 }
 
 
@@ -1710,23 +1937,27 @@ Initialize memory and call main_loop
 	PQ_GetDefaultConfig(&pq_cfg);
 	PQ_SetConfig(POWERQUAD, &pq_cfg);
 
-	/* setup sd card */
-//	sd_init(/* ... */);
-	
-	/* set up default pathes and directory */
-    OSA_TimeDelay(500);
+	// Set systick reload value to generate 1ms interrupt
+	// (done before the SD card, so that sys_clock() runs during the setup)
+	SysTick_Config(SystemCoreClock/1000U);
+
+	/* setup sd card: the detection callback sets updateFS when a card is
+	 * inserted, and is called at once if a card is already there */
+	sd_init(&card, card_detect_cb, NULL);
+
+	/* set up default pathes and directory
+	 * (OSA_TimeDelay is a no-op here: the OSA timer is not configured in
+	 * this bare-metal build, so the delay uses the SDK busy-wait) */
+	SDK_DelayAtLeastUs(500000U, SystemCoreClock);
     if (updateFS) {
-    	update_sd_state();
     	updateFS=false;
+    	update_sd_state();
     }
 
     /* LCD initialization */
 	lcd_init();
 	lcd_switch_to(LCD_DPY);
 	ginit(&gw);
-
-	// Set systick reload value to generate 1ms interrupt
-//    SysTick_Config(SystemCoreClock A COMPLETER);
 
 #ifdef MULTICORE_APP
     core1_startup( /* A COMPLETER */ );
