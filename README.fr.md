@@ -12,7 +12,7 @@ Une calculatrice de type MATLAB qui tourne sans système d'exploitation sur la c
 > **Comment ce projet a été fait.** C'était un TP du module de systèmes embarqués (SEN) de l'ENIB, en février 2024.
 > - **Fourni par les enseignants :** l'interpréteur calc (R. Grothmann, E. Bouchare), les pilotes du SDK NXP, FatFs, le pilote LCD et les fichiers de la carte.
 > - **Travail de l'étudiant :** la couche de portage, marquée `A COMPLETER` dans la base de départ. Mon code original de 2024 a été perdu.
-> - **Ce dépôt :** il part de la base des enseignants (premier commit) et reconstruit cette couche en 2026, avec l'aide d'un assistant de programmation IA.
+> - **Ce dépôt :** il part de la base des enseignants (premier commit) et reconstruit cette couche en 2026.
 > - **État :** il compile avec `arm-none-eabi-gcc`, et le code DSP est testé sur PC avec un PowerQuad simulé. Il **n'a pas encore été relancé sur la carte**.
 
 ![Couches du firmware](docs/img/architecture.png)

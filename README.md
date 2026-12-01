@@ -12,7 +12,7 @@ A MATLAB-like calculator running bare-metal on the **LPCXpresso55S69** board (Ar
 > **How this project was made.** This was a lab of the embedded systems module (SEN) at ENIB, in February 2024.
 > - **Given by the teachers:** the calc interpreter (R. Grothmann, E. Bouchare), the NXP SDK drivers, FatFs, the LCD driver and the board files.
 > - **Student work:** the porting layer, marked `A COMPLETER` in the starter. My original 2024 code was lost.
-> - **This repository:** it starts from the teachers' starter (first commit) and rebuilds that layer in 2026, with the help of an AI coding assistant.
+> - **This repository:** it starts from the teachers' starter (first commit) and rebuilds that layer in 2026.
 > - **Status:** it builds with `arm-none-eabi-gcc`, and the DSP code is unit-tested on a PC with a simulated PowerQuad. It **has not been run on the board again yet**.
 
 ![Firmware layers](docs/img/architecture.png)
